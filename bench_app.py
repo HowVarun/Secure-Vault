@@ -79,25 +79,63 @@ def scan_and_connect_peer(worker: NetworkWorker):
 # BENCHMARK 1: BATCH INGEST + VAULT INFLATION
 # ==========================================
 def run_batch_ingest(manager: VaultManager, vault_path: str):
-    num_files = int(input("\nNumber of files to ingest (e.g., 10000): ").strip() or "10000")
+    num_files = int(input("\nNumber of files to ingest (e.g., 1000): ").strip() or "1000")
     size_kb = int(input("Size per file in KB (e.g., 1): ").strip() or "1")
     payload = os.urandom(size_kb * 1024)
 
-    # Pause AutoSync during ingestion so disk ingest & network sync are measured cleanly
     if getattr(manager, 'sync_daemon', None) and manager.sync_daemon.is_running:
         manager.sync_daemon.stop()
         print("[*] AutoSync paused during ingestion.")
 
     vault_size_before = os.path.getsize(vault_path)
     ingest_times_ms = []
+    src_file = os.path.abspath("bench_payload.bin")
 
-    with tempfile.TemporaryDirectory(prefix="monolog_bench_") as tmpdir:
-        src_file = os.path.join(tmpdir, "payload.bin")
-        with open(src_file, "wb") as f:
-            f.write(payload)
+    with open(src_file, "wb") as f:
+        f.write(payload)
 
+    try:
         print(f"\n[*] Ingesting {num_files} files ({size_kb} KB each)...")
-        failed_files = []
+        for i in tqdm(range(1, num_files + 1), desc="Ingesting", unit="file"):
+            v_path = f"/bench/file_{i:05d}.bin"
+            t0 = time.perf_counter()
+            manager.skewer.push(
+                LocalOpcodes.LOCAL_INGEST,
+                source_path=src_file,
+                virtual_path=v_path
+            )
+            manager.skewer.task_queue.join()
+            ingest_times_ms.append((time.perf_counter() - t0) * 1000.0)
+    finally:
+        if os.path.exists(src_file):
+            os.remove(src_file)
+
+    vault_size_after = os.path.getsize(vault_path)
+    raw_total_bytes = num_files * size_kb * 1024
+    vault_growth_bytes = vault_size_after - vault_size_before
+    overhead_bytes = vault_growth_bytes - raw_total_bytes
+    inflation_pct = (overhead_bytes / raw_total_bytes) * 100.0 if raw_total_bytes else 0.0
+
+    csv_name = f"sender_ingest_{num_files}x{size_kb}kb.csv"
+    with open(csv_name, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["file_index", "ingest_ms"])
+        for idx, ms in enumerate(ingest_times_ms, 1):
+            w.writerow([idx, f"{ms:.4f}"])
+
+    print("\n================ STORAGE INFLATION ================")
+    print(f"Raw Data Ingested : {raw_total_bytes / (1024*1024):.3f} MB ({raw_total_bytes:,} bytes)")
+    print(f"Vault Size Growth : {vault_growth_bytes / (1024*1024):.3f} MB ({vault_growth_bytes:,} bytes)")
+    print(f"Total Overhead    : {overhead_bytes / (1024*1024):.3f} MB ({overhead_bytes:,} bytes)")
+    print(f"Inflation Factor  : +{inflation_pct:.2f}% ({overhead_bytes / num_files:.1f} bytes/file)")
+    print_stats("Sender Ingestion", ingest_times_ms)
+    print(f"[+] Saved per-file data to {csv_name}")
+
+    if input("\nStart AutoSync now to push to paired laptop? (y/n): ").strip().lower() == 'y':
+        manager.sync_daemon = AutoSyncDaemon(network_worker=manager.worker)
+        manager.sync_daemon.start()
+        print("[+] AutoSync RUNNING. Switch to Laptop B to watch sync progress.")
+    input("\nPress Enter to continue.")
 
     for i in tqdm(range(1, num_files + 1), desc="Ingesting", unit="file"):
         v_path = f"/bench/file_{i:05d}.bin"

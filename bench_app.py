@@ -1,9 +1,8 @@
 import csv
 import os
-import statistics
-import tempfile
-import time
 import sqlite3
+import statistics
+import time
 from tqdm import tqdm
 
 from modules.orchestrator import VaultManager
@@ -29,6 +28,7 @@ def start_vault_services(manager: VaultManager, start_auto_sync: bool = True):
 
 
 def stop_vault_services(manager: VaultManager):
+    """Cleanly stops AutoSyncDaemon, NetworkWorker, and TaSkewer."""
     for attr in ('sync_daemon', 'worker', 'skewer'):
         svc = getattr(manager, attr, None)
         if svc:
@@ -54,7 +54,7 @@ def print_stats(label: str, times_ms: list):
     print(f"P95    : {p95:.3f} ms")
 
 
-def scan_and_connect_peer(worker: NetworkWorker):
+def scan_and_connect_peer(worker: NetworkWorker) -> bool:
     print("\n[*] Scanning LAN for peers (5s, PAIR mode)...")
     peers = worker.discovery.scan_for_devices(scan_time_seconds=5, mode="PAIR")
     if not peers:
@@ -86,6 +86,7 @@ def run_batch_ingest(manager: VaultManager, vault_path: str):
 
     if getattr(manager, 'sync_daemon', None) and manager.sync_daemon.is_running:
         manager.sync_daemon.stop()
+        manager.sync_daemon = None
         print("[*] AutoSync paused during ingestion.")
 
     vault_size_before = os.path.getsize(vault_path)
@@ -216,45 +217,70 @@ def main():
             ch = input("Select: ").strip()
 
             if ch == '1':
-                manager.worker.enable_pairing_mode()
-                print("[*] Pairing Mode ON. Waiting for Laptop B to connect...")
-                print("[*] Press Ctrl+C ONLY after cloning finishes.")
+                name = input("Vault filename (e.g., bench.scaf): ").strip() or "bench.scaf"
+                if not name.endswith('.scaf'):
+                    name += '.scaf'
+                vault_path = os.path.join("Vaults", name)
+                mp, wp = input("Master Password: "), input("Weak PIN: ")
                 try:
-                    while True:
-                        time.sleep(1)
-                except KeyboardInterrupt:
-                    print("\n[*] Exiting Pairing Mode...")
-                finally:
-                    manager.worker.disable_pairing_mode()
+                    manager = VaultManager(vault_path)
+                    manager.create_new_vault(mp, wp)
+                    start_vault_services(manager, start_auto_sync=False)
+                    print("[+] Vault created (AutoSync paused until pairing/ingest).")
+                except Exception as e:
+                    print(f"[!] Error creating vault: {e}")
+                    manager = None
 
             elif ch == '2':
                 vaults = [f for f in os.listdir("Vaults") if f.endswith('.scaf')]
+                if not vaults:
+                    print("[!] No .scaf vaults found in 'Vaults'.")
+                    continue
                 for i, v in enumerate(vaults, 1):
                     print(f"  {i}. {v}")
-                idx = int(input("Select vault #: ").strip()) - 1
-                vault_path = os.path.join("Vaults", vaults[idx])
+                idx_str = input("Select vault # (0 to cancel): ").strip()
+                if not idx_str.isdigit() or not (1 <= int(idx_str) <= len(vaults)):
+                    continue
+                vault_path = os.path.join("Vaults", vaults[int(idx_str) - 1])
                 mp, wp = input("Master Password: "), input("Weak PIN: ")
-                manager = VaultManager(vault_path)
-                manager.unlock_hash(mp, wp)
-                manager.boot_vault()
-                start_vault_services(manager, start_auto_sync=True)
+                try:
+                    manager = VaultManager(vault_path)
+                    manager.unlock_hash(mp, wp)
+                    manager.boot_vault()
+                    start_vault_services(manager, start_auto_sync=True)
+                except Exception as e:
+                    print(f"[!] Error unlocking vault: {e}")
+                    manager = None
 
             elif ch == '3':
                 name = input("Cloned vault filename (e.g., bench_b.scaf): ").strip() or "bench_b.scaf"
                 if not name.endswith('.scaf'):
                     name += '.scaf'
                 vault_path = os.path.join("Vaults", name)
-                temp_mgr = VaultManager(vault_path)
-                temp_mgr.progress = TransferProgress()
-                node_id = int(os.getenv("SV_NODE", "2"))
-                worker = NetworkWorker(vault_manager=temp_mgr, port=65431 + node_id)
-                if scan_and_connect_peer(worker) and getattr(temp_mgr, 'dek', None):
-                    worker.stop()
-                    manager = temp_mgr
-                    start_vault_services(manager, start_auto_sync=True)
-                    print("[+] Cloned & AutoSync active.")
-                else:
-                    worker.stop()
+                temp_mgr = None
+                worker = None
+                try:
+                    temp_mgr = VaultManager(vault_path)
+                    temp_mgr.progress = TransferProgress()
+                    node_id = int(os.getenv("SV_NODE", "2"))
+                    worker = NetworkWorker(vault_manager=temp_mgr, port=65431 + node_id)
+                    if scan_and_connect_peer(worker) and getattr(temp_mgr, 'dek', None):
+                        worker.stop()
+                        manager = temp_mgr
+                        start_vault_services(manager, start_auto_sync=True)
+                        print("[+] Cloned & AutoSync active.")
+                    else:
+                        worker.stop()
+                        temp_mgr.lock_vault()
+                except Exception as e:
+                    print(f"[!] Clone error: {e}")
+                    if worker:
+                        worker.stop()
+                    if temp_mgr:
+                        try:
+                            temp_mgr.lock_vault()
+                        except Exception:
+                            pass
 
             elif ch == '4':
                 break
@@ -268,8 +294,15 @@ def main():
 
             if ch == '1':
                 manager.worker.enable_pairing_mode()
-                input("[*] Pairing Mode ON. Press Enter after Laptop B finishes cloning...")
-                manager.worker.disable_pairing_mode()
+                print("[*] Pairing Mode ON. Waiting for Laptop B to connect...")
+                print("[*] Press Ctrl+C ONLY after cloning finishes.")
+                try:
+                    while True:
+                        time.sleep(1)
+                except KeyboardInterrupt:
+                    print("\n[*] Exiting Pairing Mode...")
+                finally:
+                    manager.worker.disable_pairing_mode()
             elif ch == '2':
                 run_batch_ingest(manager, vault_path)
             elif ch == '3':

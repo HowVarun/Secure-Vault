@@ -59,7 +59,14 @@ class SyncLedger:
             tmp_path = self._filepath + ".tmp"
             with open(tmp_path, 'wb') as f:
                 f.write(iv + ciphertext)
-            os.replace(tmp_path, self._filepath)
+            for attempt in range(10):
+                try:
+                    os.replace(tmp_path, self._filepath)
+                    break
+                except PermissionError:
+                    if attempt == 9:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
            
     def append_event(self, uuid: bytes, v_ts: int, action: int):
         existing = self.ledger.get(uuid)

@@ -1,0 +1,310 @@
+=============================================================================
+SecureVault (MonoLog) - MASTER NETWORK PROTOCOL SPECIFICATION v4.0
+=============================================================================
+
+PRINCIPLES OF THE ENGINE
+
+[PRINCIPLE 1] Exact Wire Framing
+Every message sent across the raw TCP socket MUST follow this exact byte layout:
+[4-Byte Big-Endian Unsigned Int: Payload Length (N)] + [5-Byte Opcode] + [N-Byte Payload][cite: 1]
+The 4-byte integer strictly measures payload length, excluding the 4-byte 
+framing header and the 5-byte opcode[cite: 1]. The receiver loops until all N bytes 
+are buffered, preventing TCP stream fragmentation, truncation, and MTU splits[cite: 1].
+
+[PRINCIPLE 2] Categorical 5-Byte Opcodes
+All on-the-wire packets carry an exact 5-byte ASCII Opcode formatted as [1 Letter] + [4 Digits][cite: 1]:
+  R = Routing & Transport Flow Control[cite: 1, 2]
+  I = Identity, Post-Quantum Pairing & Trust Handshakes[cite: 2]
+  V = Vault Data, Chunks & Metadata Streaming[cite: 2]
+  S = Sync Control, Ledger Exchanges & Pull Requests[cite: 2]
+  N = Nuclear Operations (Dead Man's Switch & DEK Rotation)[cite: 2]
+  X = Session Teardown & Disconnects[cite: 1, 2]
+  E = Granular Cryptographic, Structural & OS Exceptions[cite: 2]
+Internal async engine tasks dispatched to the TaSkewer queue are marked with:
+  Q = Local Vault I/O, Network Ingestion & Surgeon Opcodes[cite: 2]
+
+[PRINCIPLE 3] 1-to-N Mesh Topology & Vault-Bound Quota
+  1. Authenticated Host Rule: A node CANNOT broadcast via mDNS or accept 
+     incoming connections unless a `.scaf` container is actively unlocked in 
+     memory with its Master Password and Weak PIN[cite: 1].
+  2. Device Quota (Max 5 Peers): A vault can bind up to 5 concurrent trusted 
+     peer devices in its `trusted_devices.db`. If a 6th device attempts to 
+     pair, the host transmits `[I5006] PAIR_FULL` and severs the link[cite: 2].
+  3. Dual-Layer Trust Binding:
+     - Physical Identity: Post-Quantum NIST FIPS 204 ML-DSA-87 Public Key & SHA3-256 Hash.
+     - Vault Boundary: Zero-knowledge `VAULT_ID` (`SHA3-256(b"MONOLOG_VAULT_ID:" + DEK)`)[cite: 1].
+     Two devices with mismatched `VAULT_ID`s cannot sync, eliminating cross-vault contamination[cite: 1].
+
+[PRINCIPLE 4] Zero-Trust Keyring Identity
+Master device identity is backed by ML-DSA-87. To prevent NIST FIPS 204 key-slicing
+incompatibilities, the private key and public key are split into 500-character 
+base64 micro-chunks and stored in the OS Credential Manager (Keyring) under 
+`mldsa_pvt_part_*` and `mldsa_pub_part_*`.
+
+[PRINCIPLE 5] Forensic Self-Destruction & The Dead Man's Switch
+If a device is flagged as COMPROMISED, any peer running DEK rotation or receiving
+an unauthorized connection issues a signed `[N1000] NUKE_WIPE` command[cite: 2]. Upon 
+cryptographic verification, the target node overwrites local key material in RAM, 
+shreds the vault container on disk, and terminates the host application.
+
+=============================================================================
+SECTION 1: THE MASTER OPCODE DICTIONARY (v4.0)
+
+[CATEGORY R] Routing & Transport Flow Control
+[R1000] PING:       Outbound liveness challenge (Payload: 8-byte os.urandom)[cite: 1, 2].
+[R1001] PONG:       Inbound liveness echo (Payload: 8-byte echoed bytes)[cite: 1, 2].
+[R2000] ACQ_OK:     General transport receipt confirmed (Chunk / Metadata ACK)[cite: 2].
+[R2001] ACQ_FAIL:   General transport rejection (Corrupted chunk or write error)[cite: 2].
+
+[CATEGORY I] Identity, Trust & Pairing (Post-Quantum FIPS 204)
+[I1000] DSA_HASH:   32-byte SHA3-256 digest of sender's ML-DSA-87 public key[cite: 1, 2].
+[I1001] HASH_ERR:   Public key digest does not match expected mDNS or socket hash[cite: 1, 2].
+[I2000] DSA_PUB:    Raw 2,592-byte ML-DSA-87 Public Key[cite: 1, 2].
+[I2001] PUB_ERR:    Public key failed mathematical validation[cite: 2].
+[I2100] KEM_PUB:    Client ephemeral 1,568-byte ML-KEM-1024 Public Key[cite: 2].
+[I2101] KEM_ERR:    Malformed or invalid ML-KEM-1024 Public Key[cite: 2].
+[I2200] KEM_CIPH:   Server encapsulated ML-KEM-1024 Ciphertext + AES-GCM wrapped DEK[cite: 2].
+[I2201] CIPH_ERR:   Decapsulation or DEK unwrapping failed[cite: 2].
+[I3000] DEVC_ID:    UTF-8 JSON: {"device_name", "device_type", "vault_proof", "wants_clone"}[cite: 1, 2].
+[I3001] ID_ERR:     Malformed metadata JSON or parsing error[cite: 2].
+[I4000] AUTH_INT:   SAS PIN handshake initialization / challenge ready[cite: 2].
+[I4001] AUTH_PASS:  6-digit SAS PIN verified successfully[cite: 2].
+[I4002] AUTH_FAIL:  SAS PIN mismatch; handshake rejected[cite: 2].
+[I5000] TRUST_QRY:  Fast-path lookup query (Payload: 32-byte DSA_HASH)[cite: 1, 2].
+[I5001] TRUST_YES:  Peer recognized in TrustedDevicesDatabase[cite: 1, 2].
+[I5002] TRUST_NO:   Peer unknown; transition to Pairing Room[cite: 1, 2].
+[I5003] DEVC_RM:    Unilateral trust revocation / stale record ejection[cite: 1, 2].
+[I5004] TRUST_RM:   Acknowledgment of trust record deletion[cite: 1, 2].
+[I5005] TRUST_NF:   Peer not found in local trust database[cite: 2].
+[I5006] PAIR_FULL:  Vault device quota exceeded (Max 5 peers reached)[cite: 2].
+
+[CATEGORY V] Vault Data Operations
+[V1000] SYNC_REQ:   Pull request (Payload: [16-byte UUID] + [1-byte force_full flag])[cite: 1, 2].
+[V1001] SYNC_NUL:   End-of-turn marker; queue empty, hand control to peer[cite: 2].
+[V1002] SYNC_ERR:   Sync pipeline initialization failed (DB lock / busy)[cite: 2].
+[V2000] VAULT_FULL: Full vault archive transfer stream (.scaf transit container)[cite: 2].
+[V2001] VFUL_ERR:   Transit vault packaging or unpack error[cite: 2].
+[V3000] VAULT_META: MessagePack dictionary (Rename payload or Data Header metadata)[cite: 1, 2].
+[V3001] VMETA_ERR:  Failed to parse or apply metadata update[cite: 2].
+[V4000] VAULT_DATA: Raw encrypted chunk payload with IV and cargo offsets[cite: 2].
+[V4001] VDATA_ERR:  Failed to apply cargo data (Disk full / Hash mismatch)[cite: 2].
+
+[CATEGORY S] Sync Session Control & Granular Requests
+[S1000] SYNCO:      Sync session initiation (Payload: 32-byte VAULT_ID)[cite: 1, 2].
+[S2000] SYNC_LDG:   MessagePack serialized Unsynced Ledger dictionary[cite: 1, 2].
+[S2001] SYNC_DLT:   Mid-session Delta Ledger for newly minted conflict UUIDs[cite: 1, 2].
+[S2100] FORCE_FULL: Flag instructing responder to send full cargo stream[cite: 2].
+[S2200] REQ_META:   Flag instructing responder to send metadata-only update[cite: 2].
+
+[CATEGORY N] Nuclear Operations & Cryptographic Severance
+[N1000] NUKE_WIPE:  Forensic Dead Man's Switch (MsgPack: [Sender PubKey, Signature])[cite: 2].
+[N1001] NUKE_ERR:   Nuclear command rejected (Signature or Hash invalid)[cite: 2].
+[N2000] DEK_CHNG:   Global DEK Rotation notification (Sever & Isolate)[cite: 2].
+[N2001] DEK_ERR:    DEK rotation aborted; rolled back to previous state[cite: 2].
+
+[CATEGORY X] Session Teardown
+[X0000] BYE_GRACE:  Normal session closure; cleanly drop socket[cite: 1, 2].
+[X1000] BYE_FORCE:  Immediate abort due to security violation or timeout[cite: 1, 2].
+
+[CATEGORY E] Granular Error Codes
+[E1000] ERR_MATH:   Cryptographic verification failure (ML-DSA / ML-KEM / GCM Tag)[cite: 2].
+[E2000] ERR_PARSE:  Malformed JSON, invalid MsgPack, or struct unpack error[cite: 2].
+[E3000] ERR_ENV:    System-level I/O failure (Disk Full, Permission Denied, No RAM)[cite: 2].
+[E4000] ERR_NET:    Socket timeout, RST, connection aborted, or [WinError 10038/10053][cite: 2].
+[E9999] ERR_FATAL:  Unhandled runtime exception[cite: 1, 2].
+
+-----------------------------------------------------------------------------
+[CATEGORY Q] Local TaSkewer Queue Engine (Internal Opcodes)
+[Q1000] LOCAL_INGEST:    Push newly encrypted file into local .scaf cargo[cite: 2].
+[Q1001] LOCAL_DELETE:    Soft-delete active file record in vaultdb[cite: 2].
+[Q1002] LOCAL_RENAME:    Update virtual path in vaultdb[cite: 2].
+[Q1003] LOCAL_MARK_SYNC: Advance sync ledger timestamp for target peer[cite: 2].
+[Q1004] LOCAL_EDIT:      Re-ingest modified ghost file after external editor closes[cite: 2].
+[Q1005] LOCAL_FORK:      Branch local unsynced edit to new conflict UUIDv7[cite: 2].
+[Q1006] LOCAL_RESTORE:   Duplicate raw encrypted cargo chunks to resurrect version[cite: 2].
+[Q2000] NET_DATA:        Ingest remote file cargo + metadata streamed over network[cite: 2].
+[Q2001] NET_META:        Apply remote metadata update (Rename) to vaultdb[cite: 2].
+[Q2002] NET_DEL:         Apply remote soft-deletion to vaultdb[cite: 2].
+[Q3000] VACUUM:          Run dead cargo compaction and defragment .scaf file[cite: 2].
+[Q3001] ROTATE_DEK:      Execute Sever & Isolate protocol (Re-wrap cargo with new key)[cite: 2].
+[Q3002] CHANGE_PASS:     Re-derive KEK via MfaKdf and update header lockbox[cite: 2].
+
+=============================================================================
+SECTION 2: DISCOVERY, TRUST ROUTING & CLONING
+
+PART 1: Authenticated mDNS & Liveness Handshake
+-----------------------------------------------
+1. mDNS Discovery:
+   Host broadcasts `_securevault._tcp.local.` with TXT records:
+   - `ML-DSA-HASH`: 64-character hex string of `SHA3-256(mldsa_pub_key)`.
+   - `VAULT-ID`: 64-character hex string of `SHA3-256(b"MONOLOG_VAULT_ID:" + DEK)`.
+2. Connection Handshake:
+   Client connects via TCP and issues `[R1000] PING` with 8 random bytes (`os.urandom(8)`)[cite: 1, 2].
+   Host returns `[R1001] PONG` with identical bytes[cite: 1, 2].
+   Client aborts on mismatch (`[X1000] BYE_FORCE`)[cite: 1, 2].
+
+PART 2: Trust Routing Protocols
+-------------------------------
+Before entering pairing or sync, nodes run outbound/inbound trust arbitration:
+
+Case A: Peer Flagged as COMPROMISED (Dead Man's Switch Triggered)
+  1. Node checks `trusted_devices.db`. If peer's `is_compromised == 1`:
+     Node signs payload `b"WIPE:" + peer_dsa_hash` using local ML-DSA-87 private key.
+     Node transmits `[N1000] NUKE_WIPE` packed as `[sender_pub_key, signature]`[cite: 2].
+     Node tears down connection with `[X1000] BYE_FORCE`[cite: 1, 2].
+  2. Peer receives `[N1000] NUKE_WIPE`, parses via `msgpack.Unpacker(raw=True)`:
+     - Verifies signature over `b"WIPE:" + local_dsa_hash`.
+     - Confirms sender public key matches an authorized peer in `trusted_devices.db`.
+     - Invokes `VaultDynamicManager.execute_self_destruct()`.
+     - Vault file is zeroed/shredded, Keyring is purged, process terminates.
+
+Case B: Known Trusted Peer (`is_known == True`)
+  1. Client sends `[I5000] TRUST_QRY` carrying its 32-byte `DSA_HASH`[cite: 1, 2].
+  2. Server evaluates trust:
+     - If recognized: Returns `[I5001] TRUST_YES` -> Advance to Sync Session[cite: 1, 2].
+     - If deleted locally: Returns `[I5003] DEVC_RM`[cite: 1, 2]. Client removes server 
+       from its trust records, returns `[I5004] TRUST_RM`, and prompts for re-pairing[cite: 1, 2].
+
+Case C: Unknown Peer (`is_known == False`)
+  1. Server verifies peer count: If `count(trusted_devices) >= 5`, server replies 
+     `[I5006] PAIR_FULL` and severs connection[cite: 2].
+  2. Client sends `[I1000] DSA_HASH`[cite: 1, 2].
+  3. Server returns `[I5002] TRUST_NO` -> Advance to Pairing Room[cite: 1, 2].
+
+PART 3: The Pairing Room & ML-KEM Vault Cloning
+------------------------------------------------
+1. Key & Metadata Verification:
+   - Both nodes exchange raw 2,592-byte public keys via `[I2000] DSA_PUB`[cite: 1, 2].
+   - Hashes are verified via `hmac.compare_digest(SHA3_256(pub), expected_hash)`[cite: 1].
+   - Both exchange `[I3000] DEVC_ID` JSON payloads containing:
+     `{"device_name", "device_type", "vault_proof", "wants_clone"}`[cite: 1, 2].
+   - Server resolves naming collisions by appending `(1)`, `(2)` if nicknames conflict.
+2. Short Authentication String (SAS PIN):
+   - Host sends `[I4000] AUTH_INT`[cite: 2].
+   - Both calculate 6-digit numeric PIN:
+     `PIN = SasPass.derive_pass(Server_Pub_Key, Client_Pub_Key)`[cite: 1].
+   - Client displays PIN on screen[cite: 1].
+   - Server operator enters PIN. If verified, server sends `[I4001] AUTH_PASS`[cite: 1, 2].
+   - Client echoes `[I4001] AUTH_PASS`[cite: 1, 2]. (Mismatches trigger `[I4002] AUTH_FAIL`)[cite: 2].
+3. Cloning Handshake (`wants_clone == True`):
+   - A client with `vault_id.startswith(b"PRE_VAULT")` requests a clone.
+   - Client generates ML-KEM-1024 keypair and sends `[I2100] KEM_PUB` (1,568 bytes)[cite: 2].
+   - Server encapsulates shared secret `(ciph, shared_secret) = KEM.encaps(KEM_PUB)`.
+   - Server wraps transit vault via `VaultDynamicManager.prepare_vault_transfer(shared_secret)`.
+   - Server transmits `[I2200] KEM_CIPH` carrying `ciph`[cite: 2].
+   - Server streams `.scaf.tmp` container via `[V2000] VAULT_FULL`[cite: 2].
+   - Client receives stream, calls `process_received_vault`, prompts local user for 
+     new Master Password + PIN, and initializes local `.scaf` container.
+   - Both nodes record peer in `trusted_devices.db` and transition to sync.
+
+=============================================================================
+SECTION 3: STATE-COMPACTED TURN-BASED SYNC ENGINE
+
+PART 1: Vault-Bound Authentication
+-----------------------------------
+1. Client sends `[S1000] SYNCO` carrying its 32-byte `VAULT_ID`[cite: 1, 2].
+2. Server validates `constant_time_compare(Client_Vault_ID, Host_Vault_ID)`:
+   - Match: Server replies `[R2000] ACQ_OK`[cite: 1, 2].
+   - Mismatch: Server transmits `[E9999] ERR_FATAL` followed by `[X1000] BYE_FORCE`[cite: 1, 2].
+
+PART 2: Ledger Exchange & The 4-State Auditor
+---------------------------------------------
+Both nodes call `ledger.get_unsynced_payload()`, which outputs compacted state:
+`{ uuid: [ v_ts, action_id ] }`[cite: 1].
+Both exchange ledgers using `[S2000] SYNC_LDG`[cite: 1, 2].
+
+The node running `_auditor` processes each UUID through the 4-State Matrix:
+
+  +---------+-----------------------------------+-----------------------------+
+  | State   | Condition                         | Action Dispatched           |
+  +---------+-----------------------------------+-----------------------------+
+  | State 1 | Peer Action == DELETE (0)         | Issue `[Q2002] NET_DEL`     |
+  |         |                                   | Skip network pull.          |
+  +---------+-----------------------------------+-----------------------------+
+  | State 2 | Local Action == DELETE (0)        | Remote peer must resurrect; |
+  |         | AND Peer Action != DELETE         | Fall-through to State 4     |
+  |         |                                   | with `FORCE_FULL = True`.   |
+  +---------+-----------------------------------+-----------------------------+
+  | State 3 | Action == RENAME (1)              | Send `[V1000] SYNC_REQ`     |
+  |         | AND `p_data_ts == l_data_ts`      | with `force_full = 0x00`.   |
+  |         | AND File is active locally        | Apply `[Q2001] NET_META`.   |
+  +---------+-----------------------------------+-----------------------------+
+  | State 4 | `p_v_ts > l_v_ts` (Ingest/Edit)   | Send `[V1000] SYNC_REQ`     |
+  |         | OR file missing/inactive locally  | with `force_full = 0x01`.   |
+  |         |                                   | Ingest chunks via `NET_DATA`|
+  +---------+-----------------------------------+-----------------------------+
+
+PART 3: Turn-Based Pull Execution & Handover
+--------------------------------------------
+1. TURN 1:
+   - Client runs `_auditor()` and pulls items via `_fetcher()`[cite: 1].
+   - Server services requests via `_serve_peer_requests()`[cite: 1].
+   - Client finishes pull queue and transmits `[V1001] SYNC_NUL`[cite: 2].
+2. TURN 2:
+   - Server exits `_serve_peer_requests()`, runs `_auditor()` and `_fetcher()`[cite: 1].
+   - Client enters `_serve_peer_requests()`[cite: 1].
+   - Server finishes pull queue and transmits `[V1001] SYNC_NUL`[cite: 2].
+3. TEARDOWN:
+   - Both nodes execute `[Q1003] LOCAL_MARK_SYNC` for the peer's hash[cite: 2].
+   - Server updates `last_seen` timestamp in `trusted_devices.db`.
+   - Node transmits `[X0000] BYE_GRACE` and cleanly closes socket[cite: 1, 2].
+
+PART 4: Granular Data Streaming
+-------------------------------
+When servicing `[V1000] SYNC_REQ (payload = [16-byte UUID] + [1-byte force_full])`[cite: 1, 2]:
+1. If `force_full == 0x00` (Lightweight Rename):
+   - Responder sends `[V3000] VAULT_META` with `{"type": "rename", "v_path": ...}`[cite: 1, 2].
+   - Requester applies rename via `[Q2001] NET_META` and responds `[R2000] ACQ_OK`[cite: 1, 2].
+2. If `force_full == 0x01` (Full File Cargo Stream):
+   - Responder extracts chunk mapping, normalizes offsets, and transmits 
+     `[V3000] VAULT_META` carrying `{"type": "data_header", "hashmap": [...]}`[cite: 1, 2].
+   - Requester replies `[R2000] ACQ_OK`[cite: 1, 2].
+   - Responder loops through chunks, streaming each via `[V4000] VAULT_DATA`[cite: 2].
+   - Requester writes chunks to staging storage and returns `[R2000] ACQ_OK` for each chunk[cite: 1, 2].
+   - Requester dispatches `[Q2000] NET_DATA` to TaSkewer[cite: 2].
+
+=============================================================================
+SECTION 4: CONFLICT RESOLUTION & RAW CHUNK RESTORATION
+
+PART 1: Local Conflict Forking (Branching)
+------------------------------------------
+If `peer_v_ts >= local_v_ts` and the file was modified locally without syncing:
+1. Engine detects conflict during `_auditor` evaluation.
+2. Rather than discarding the local un-synced edit:
+   - System generates a new UUIDv7 via `IDGenerator.generate_file_id()`.
+   - Binds existing local chunks in `hashmap` to the new UUID.
+   - Generates conflict path via `vaultdb.assign_name("filename (Conflicted Copy).ext")`.
+   - Enqueues `[Q1005] LOCAL_FORK` into TaSkewer[cite: 2].
+   - Emits `[S2001] SYNC_DLT` to register the new branch on the local ledger[cite: 2].
+3. The incoming version from the remote peer is applied cleanly to original UUID.
+
+PART 2: Zero-Decryption Raw Chunk Restoration
+---------------------------------------------
+When resurrecting an archived or deleted file (`[Q1006] LOCAL_RESTORE`):
+1. The engine retrieves metadata and chunk descriptors for `(uuid, archived_v_ts)`.
+2. Existing raw ciphertext chunks are copied directly from the `.scaf` container:
+   `raw_ct = vaultio.read_cargo(chunk['start'], chunk['end'])`
+   `vaultio.append_cargo(raw_ct)`
+3. Chunks are appended without decrypting or re-encrypting.
+   - Bypasses AES-GCM decryption entirely, avoiding `InvalidTag` exceptions.
+   - Operates at disk bus speeds (instant restoration for multi-gigabyte files).
+4. New chunk offsets and a fresh `v_ts` are committed to `hashmap` and `vaultdb`.
+
+=============================================================================
+SECTION 5: TITANIUM DEK ROTATION (SEVER & ISOLATE)
+
+When the Master Key is rotated (`[Q3001] ROTATE_DEK`):
+1. UI presents list of all known devices across all historical vault iterations.
+2. Operator specifies devices to flag as COMPROMISED:
+   - Flagged devices have `is_compromised = 1` set in `trusted_devices.db`.
+3. TaSkewer locks the vault and invokes `VaultDynamicManager.rotate_titanium_dek()`:
+   - Derives new 32-byte DEK via `os.urandom(32)`.
+   - Loops over all active cargo chunks: decrypts with old DEK, re-encrypts with new DEK.
+   - Re-encrypts `vaultdb` and `hashmap` metadata payloads.
+   - Wipes previous sync ledgers (`.sync.enc`).
+   - Generates new `VAULT_ID` (`SHA3-256(b"MONOLOG_VAULT_ID:" + new_dek)`).
+4. Un-flagged paired peers receive `[N2000] DEK_CHNG` or are soft-unpaired, requiring 
+   a fresh SAS PIN pairing session to acquire the new DEK.
+5. Flagged devices connecting to the network are intercepted by `_outbound_router` or 
+   `_inbound_router` and issued `[N1000] NUKE_WIPE`, wiping their storage[cite: 2].
+=============================================================================

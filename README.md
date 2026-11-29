@@ -1,4 +1,4 @@
-# SecureVault (MonoLog)
+# MonoLog
 
 An offline-first, post-quantum encrypted file vault. Everything you store lives inside a single
 `.scaf` container file — encrypted, versioned, and self-describing — and multiple devices keep
@@ -84,7 +84,7 @@ are grouped by letter — `R` routing, `I` identity/pairing, `V` vault data, `S`
 
 The pairing and sync flow, briefly:
 
-1. Host broadcasts `_securevault._tcp.local.` with its ML-DSA public key hash. Broadcasting
+1. Host broadcasts `_monolog-pair._tcp.local.` with its ML-DSA public key hash. Broadcasting
    requires an unlocked vault.
 2. Client connects, exchanges `PING`/`PONG` with 8 random bytes to prove liveness.
 3. `TRUST_QRY` with the peer's key hash takes either the fast path (already trusted → sync) or
@@ -140,7 +140,7 @@ be enabled in your `liboqs` build.
 ## Running it
 
 ```bash
-python app2.py
+python app3.py
 ```
 
 Vaults are created in and loaded from the `Vaults/` directory.
@@ -172,7 +172,7 @@ Option 11 runs the `SyncWorker` in either server mode (wait for an incoming peer
 (scan the LAN and connect), and exposes the trusted-devices manager: nicknames, pause/resume sync,
 soft unpair, and the compromised-device flag that arms the dead man's switch.
 
-`app.py` is the earlier single-process CLI, kept in the repo for reference. `app2.py` is the
+`app.py` is the earlier single-process CLI, kept in the repo for reference. `app3.py` is the
 current entry point.
 
 ### Testing two nodes on one machine
@@ -181,7 +181,7 @@ Set `SV_NODE` before launching. It offsets the listening port, namespaces the ke
 gives each node its own trusted-devices database:
 
 ```powershell
-$env:SV_NODE = "2"; python app2.py    # listens on 65433, separate identity
+$env:SV_NODE = "2"; python app3.py    # listens on 65433, separate identity
 ```
 
 Leave it unset (or `1`) for normal use on port 65432.
@@ -191,7 +191,7 @@ Leave it unset (or `1`) for normal use on port 65432.
 ## Repository layout
 
 ```
-app2.py                      Current CLI entry point
+app3.py                      Current CLI entry point
 app.py                       Earlier CLI, retained for reference
 modules/                     Library code (see Architecture)
 Tests/                       Standalone scripts exercising crypto, sync and the PQC handshake

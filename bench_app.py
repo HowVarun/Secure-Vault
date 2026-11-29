@@ -3,6 +3,7 @@ import os
 import statistics
 import tempfile
 import time
+import sqlite3
 from tqdm import tqdm
 
 from modules.orchestrator import VaultManager
@@ -91,12 +92,13 @@ def run_batch_ingest(manager: VaultManager, vault_path: str):
     ingest_times_ms = []
     src_file = os.path.abspath("bench_payload.bin")
 
-    with open(src_file, "wb") as f:
-        f.write(payload)
-
     try:
         print(f"\n[*] Ingesting {num_files} files ({size_kb} KB each)...")
         for i in tqdm(range(1, num_files + 1), desc="Ingesting", unit="file"):
+            if not os.path.exists(src_file):
+                with open(src_file, "wb") as f:
+                    f.write(payload)
+
             v_path = f"/bench/file_{i:05d}.bin"
             t0 = time.perf_counter()
             manager.skewer.push(
@@ -137,69 +139,14 @@ def run_batch_ingest(manager: VaultManager, vault_path: str):
         print("[+] AutoSync RUNNING. Switch to Laptop B to watch sync progress.")
     input("\nPress Enter to continue.")
 
-    for i in tqdm(range(1, num_files + 1), desc="Ingesting", unit="file"):
-        v_path = f"/bench/file_{i:05d}.bin"
-        t0 = time.perf_counter()
-        success = False
-
-        for attempt in range(3):
-            try:
-                manager.skewer.push(
-                    LocalOpcodes.LOCAL_INGEST,
-                    source_path=src_file,
-                    virtual_path=v_path
-                )
-                manager.skewer.task_queue.join()
-                success = True
-                break
-            except Exception as e:
-                if attempt == 2:
-                    failed_files.append((v_path, str(e)))
-                else:
-                    time.sleep(0.05)
-
-        if success:
-            ingest_times_ms.append((time.perf_counter() - t0) * 1000.0)
-
-    if failed_files:
-        print(f"\n[!] {len(failed_files)} files failed after retries. First error: {failed_files[0]}")
-
-    vault_size_after = os.path.getsize(vault_path)
-    raw_total_bytes = num_files * size_kb * 1024
-    vault_growth_bytes = vault_size_after - vault_size_before
-    overhead_bytes = vault_growth_bytes - raw_total_bytes
-    inflation_pct = (overhead_bytes / raw_total_bytes) * 100.0 if raw_total_bytes else 0.0
-
-    # Save per-file ingest CSV
-    csv_name = f"sender_ingest_{num_files}x{size_kb}kb.csv"
-    with open(csv_name, "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["file_index", "ingest_ms"])
-        for idx, ms in enumerate(ingest_times_ms, 1):
-            w.writerow([idx, f"{ms:.4f}"])
-
-    print("\n================ STORAGE INFLATION ================")
-    print(f"Raw Data Ingested : {raw_total_bytes / (1024*1024):.3f} MB ({raw_total_bytes:,} bytes)")
-    print(f"Vault Size Growth : {vault_growth_bytes / (1024*1024):.3f} MB ({vault_growth_bytes:,} bytes)")
-    print(f"Total Overhead    : {overhead_bytes / (1024*1024):.3f} MB ({overhead_bytes:,} bytes)")
-    print(f"Inflation Factor  : +{inflation_pct:.2f}% ({overhead_bytes / num_files:.1f} bytes/file)")
-    print_stats("Sender Ingestion", ingest_times_ms)
-    print(f"[+] Saved per-file data to {csv_name}")
-
-    # Resume AutoSync so Laptop B starts pulling
-    if input("\nStart AutoSync now to push to paired laptop? (y/n): ").strip().lower() == 'y':
-        manager.sync_daemon = AutoSyncDaemon(network_worker=manager.worker)
-        manager.sync_daemon.start()
-        print("[+] AutoSync RUNNING. Switch to Laptop B to watch sync progress.")
-    input("\nPress Enter to continue.")
-
 
 # ==========================================
 # BENCHMARK 2: RECEIVER SYNC TRACKER
 # ==========================================
 def run_receiver_monitor(manager: VaultManager):
-    expected_new = int(input("\nExpected incoming files to track (e.g., 10000): ").strip() or "10000")
-    initial_files = set(manager.vaultdb.get_active_files())
+    expected_new = int(input("\nExpected incoming files to track (e.g., 1000): ").strip() or "1000")
+    with manager.io_lock:
+        initial_files = set(manager.vaultdb.get_active_files())
     seen = set(initial_files)
     arrival_deltas_ms = []
     first_arrival_t = None
@@ -210,7 +157,13 @@ def run_receiver_monitor(manager: VaultManager):
 
     try:
         while len(seen) - len(initial_files) < expected_new:
-            current = set(manager.vaultdb.get_active_files())
+            try:
+                with manager.io_lock:
+                    current = set(manager.vaultdb.get_active_files())
+            except (sqlite3.ProgrammingError, sqlite3.OperationalError):
+                time.sleep(0.05)
+                continue
+
             new_items = current - seen
             if new_items:
                 now = time.perf_counter()
@@ -218,14 +171,13 @@ def run_receiver_monitor(manager: VaultManager):
                     first_arrival_t = now
                     last_arrival_t = now
                 count = len(new_items)
-                # Distribute elapsed time evenly if multiple files committed in one poll tick
                 delta_per_file = ((now - last_arrival_t) * 1000.0) / count
                 for _ in range(count):
                     arrival_deltas_ms.append(delta_per_file)
                 last_arrival_t = now
                 seen.update(new_items)
                 pbar.update(count)
-            time.sleep(0.01)
+            time.sleep(0.05)
     except KeyboardInterrupt:
         print("\n[!] Stopped early by user.")
     finally:
@@ -239,7 +191,7 @@ def run_receiver_monitor(manager: VaultManager):
         for idx, ms in enumerate(arrival_deltas_ms, 1):
             w.writerow([idx, f"{ms:.4f}"])
 
-    print(f"\n================ RECEIVER SYNC RESULTS ================")
+    print("\n================ RECEIVER SYNC RESULTS ================")
     print(f"Wall-Clock Sync Time : {total_sync_s:.3f} s")
     print_stats("Receiver Sync Arrival", arrival_deltas_ms)
     print(f"[+] Saved per-file data to {csv_name}")
@@ -264,15 +216,16 @@ def main():
             ch = input("Select: ").strip()
 
             if ch == '1':
-                name = input("Vault filename (e.g., bench.scaf): ").strip() or "bench.scaf"
-                if not name.endswith('.scaf'):
-                    name += '.scaf'
-                vault_path = os.path.join("Vaults", name)
-                mp, wp = input("Master Password: "), input("Weak PIN: ")
-                manager = VaultManager(vault_path)
-                manager.create_new_vault(mp, wp)
-                start_vault_services(manager, start_auto_sync=False)
-                print("[+] Vault created (AutoSync paused until pairing/ingest).")
+                manager.worker.enable_pairing_mode()
+                print("[*] Pairing Mode ON. Waiting for Laptop B to connect...")
+                print("[*] Press Ctrl+C ONLY after cloning finishes.")
+                try:
+                    while True:
+                        time.sleep(1)
+                except KeyboardInterrupt:
+                    print("\n[*] Exiting Pairing Mode...")
+                finally:
+                    manager.worker.disable_pairing_mode()
 
             elif ch == '2':
                 vaults = [f for f in os.listdir("Vaults") if f.endswith('.scaf')]

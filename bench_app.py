@@ -76,9 +76,9 @@ def scan_and_connect_peer(worker: NetworkWorker) -> bool:
     return True
 
 
-# ==========================================
-# BENCHMARK 1: BATCH INGEST + VAULT INFLATION
-# ==========================================
+
+#BENCHMARK 1: BATCH INGEST + VAULT INFLATION
+
 def run_batch_ingest(manager: VaultManager, vault_path: str):
     num_files = int(input("\nNumber of files to ingest (e.g., 1000): ").strip() or "1000")
     size_kb = int(input("Size per file in KB (e.g., 1): ").strip() or "1")

@@ -13,25 +13,23 @@ class SecureNetworkTransport:
         else:
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.aesgcm = None
-            
         self.buffer = buffer_size
+        self._configure_socket()
 
     def _configure_socket(self):
         try:
-            #disabling nagle's algorithm
-            self.sock.setsockopt(socket.IPROTO_TCP, socket.TCP_NODELAY, 1)
-            #xpanding os kernel sliding window
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4*onemb)
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4*onemb)
+            # Disabling Nagle's algorithm (fixed IPPROTO_TCP spelling)
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            # Expanding OS kernel sliding window
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * onemb)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * onemb)
         except Exception as e:
             print(f"Network configuration failed {e}")
 
     def enable_tunnel_encryption(self, session_key: bytes):
-        #activates AES-GCM Tunnel for all subsequent packets
         if len(session_key) != 32:
             raise ValueError("AES-256-GCM requires a 32-byte key")
         self.aesgcm = AesGcm(session_key)
-        # print("[*] Ephemeral AES-256-GCM Tunnel Established.")
 
     def send_message(self, opcode: bytes, data: bytes = b""):
         if len(opcode) != 5:

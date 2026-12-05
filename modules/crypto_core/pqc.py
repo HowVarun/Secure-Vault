@@ -2,7 +2,7 @@ from oqs.oqs import Signature, KeyEncapsulation
 
 class MLDSA:
     def __init__(self, secret_key: bytes = None, public_key: bytes = None):
-        self.algorithm = 'ML-DSA-87'
+        self.algorithm = 'ML-DSA-65'
         self.has_key = False
         self._cached_pub = public_key
         
@@ -33,7 +33,7 @@ class MLDSA:
         return self.signature.sign(m_message)
     
     def verify(self, message: bytes, signature: bytes, public_key: bytes):
-        with Signature('ML-DSA-87') as local_sign:
+        with Signature('ML-DSA-65') as local_sign:
             m_message = bytes(message)
             m_signature = bytes(signature)
             m_public_key = bytes(public_key)

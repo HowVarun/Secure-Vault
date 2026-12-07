@@ -20,6 +20,77 @@ from modules.crypto_core import hashing, SasPass, AesGcm, MLKEM
 class SecurityError(Exception):
     pass
 
+class _ReceiveCheckpoint:
+    """One temp file holding every file received since the last commit.
+
+    Only the network thread touches it, and it never touches the vault. Chunks
+    are appended back to back and each chunk's (iv, start, end) is measured
+    here with tell(), so the receiver never depends on how the sender laid out
+    its own chunks. seal() hands the file to the skewer as one NET_BATCH.
+    """
+
+    def __init__(self, storage_dir: str, budget: int, max_files: int = 100):
+        self.dir = storage_dir
+        self.budget = budget
+        self.max_files = max_files
+        self._file = None
+        self._open()
+
+    def _open(self):
+        fd, self.path = tempfile.mkstemp(dir=self.dir, suffix=".ckpt")
+        self._file = os.fdopen(fd, "wb")
+        self.specs = []
+        self.bytes = 0
+
+    def is_empty(self) -> bool:
+        return not self.specs
+
+    def full(self) -> bool:
+        return self.bytes >= self.budget or len(self.specs) >= self.max_files
+
+    def mark(self) -> int:
+        return self._file.tell()
+
+    def rollback(self, mark: int):
+        """Drops a partly received file. Truncating is safe here, unlike on the
+        vault: nothing but this checkpoint points into the temp file."""
+        self._file.seek(mark)
+        self._file.truncate()
+
+    def write_stream(self, stream, ivs: list) -> list:
+        chunks = []
+        for blob in stream:
+            if len(chunks) >= len(ivs):
+                raise ValueError("peer sent more chunks than its header listed")
+            start = self._file.tell()
+            self._file.write(blob)
+            chunks.append({"iv": ivs[len(chunks)], "start": start, "end": start + len(blob)})
+        if len(chunks) != len(ivs):
+            raise ValueError(f"peer sent {len(chunks)} chunks, header listed {len(ivs)}")
+        return chunks
+
+    def add(self, spec: dict):
+        self.specs.append(spec)
+        self.bytes += sum(c["end"] - c["start"] for c in spec["chunks"])
+
+    def seal(self):
+        """Closes this checkpoint and opens the next. Returns (path, specs, length)."""
+        length = max((s["chunks"][-1]["end"] for s in self.specs if s["chunks"]), default=0)
+        self._file.close()
+        sealed = (self.path, self.specs, length)
+        self._open()
+        return sealed
+
+    def discard(self):
+        if self._file is not None and not self._file.closed:
+            self._file.close()
+        if os.path.exists(self.path):
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+
+
 class NetworkWorker:
     def __init__(self, vault_manager ,port: int = 65432, storage_dir=None):
         #debugging and testing simultaneous machine operation
@@ -856,7 +927,7 @@ class NetworkWorker:
 
             # 2. Swap Unsynced Ledgers
             sync_aes = AesGcm(self.vault_manager.dek)
-            local_unsynced = self.ledger.get_unsynced_payload()
+            local_unsynced = self._outgoing_ledger_payload()
             ldg_pt = msgpack.packb(local_unsynced, use_bin_type=True)
             ldg_iv, ledg_ct = sync_aes.encrypt_cipherstream(ldg_pt)
             local_payload = ldg_iv + ledg_ct
@@ -875,7 +946,7 @@ class NetworkWorker:
             if is_client:
                 # Client audits and pulls first
                 pull_list = self._auditor(peer_unsynced_data, last_seen, is_client)
-                self._fetcher(transport, pull_list)
+                self._fetcher(transport, pull_list, last_seen)
                 
                 # Client becomes the Server
                 self._serve_peer_requests(transport)
@@ -884,7 +955,7 @@ class NetworkWorker:
                 self._serve_peer_requests(transport)
                 # Server gets its turn to pull
                 pull_list = self._auditor(peer_unsynced_data, last_seen, is_client)
-                self._fetcher(transport, pull_list)
+                self._fetcher(transport, pull_list, last_seen)
 
             # 4. Graceful Teardown
             if self.skewer:
@@ -899,15 +970,38 @@ class NetworkWorker:
             except Exception:
                 pass
 
+    def _outgoing_ledger_payload(self) -> dict:
+        """The state vector sent to the peer, minus files marked local only.
+
+        Leaving a local-only file out of the payload, rather than refusing it
+        when asked, is what stops the peer from ever requesting it -- so the
+        peer never counts our refusal as one of its failed syncs.
+        """
+        payload = self.ledger.get_unsynced_payload()
+        local_only = self.vault_manager.local_only_uuids()
+        if local_only:
+            payload = {u: s for u, s in payload.items() if u not in local_only}
+        return payload
+
     def _auditor(self, peer_unsynced_data: dict, last_seen: float, is_client: bool) -> dict:
         local_ledger = self.ledger.get_unsynced_payload() # dict: {uuid: [data_ts, meta_ts, is_del]}
         active_local_files = dict(self.vault_manager.vaultdb.get_active_files()) if hasattr(self.vault_manager, 'vaultdb') else {}
+        sync_states = self.vault_manager.get_sync_states() if hasattr(self.vault_manager, 'get_sync_states') else {}
         pull_list = {}
         
         for p_uuid, p_state in peer_unsynced_data.items():
             p_data_ts, p_meta_ts, p_is_del = p_state[0], p_state[1], p_state[2]
             l_state = local_ledger.get(p_uuid, [0, 0, False])
             l_data_ts, l_meta_ts, l_is_del = l_state[0], l_state[1], l_state[2]
+
+            # SYNC POLICY: local only is never pulled. An auto-disabled file (0)
+            # is skipped until the peer produces a newer version than the one
+            # that kept failing, i.e. one newer than our last completed session.
+            sync_state = sync_states.get(p_uuid, 3)
+            if sync_state == -1:
+                continue
+            if sync_state == 0 and p_meta_ts <= last_seen:
+                continue
             
             # ==========================================================
             # STATE 1: BOTH DELETED (Nothing to do)
@@ -938,7 +1032,8 @@ class NetworkWorker:
                         "p_meta_ts": p_meta_ts,
                         "l_data_ts": l_data_ts,
                         "l_meta_ts": l_meta_ts,
-                        "l_is_del": l_is_del
+                        "l_is_del": l_is_del,
+                        "l_live_v_ts": active_local_files.get(p_uuid)
                     }
                 # If our local edit/rename is newer than their delete, we ignore their delete.
                 # On the peer's turn (State 3), they will resurrect the file from us.
@@ -962,7 +1057,8 @@ class NetworkWorker:
                         "p_meta_ts": p_meta_ts,
                         "l_data_ts": l_data_ts,
                         "l_meta_ts": l_meta_ts,
-                        "l_is_del": l_is_del
+                        "l_is_del": l_is_del,
+                        "l_live_v_ts": active_local_files.get(p_uuid)
                     }
                 continue
 
@@ -1008,56 +1104,89 @@ class NetworkWorker:
                 "p_meta_ts": p_meta_ts,
                 "l_data_ts": l_data_ts,
                 "l_meta_ts": l_meta_ts,
-                "l_is_del": l_is_del
+                "l_is_del": l_is_del,
+                "l_live_v_ts": active_local_files.get(p_uuid)
             }
             
         return pull_list
 
-    def _fetcher(self, transport: SecureNetworkTransport, pull_list: dict):
-        for p_uuid, data in pull_list.items():
-            p_action = data["action"]
-            needs_data = data["needs_data"]
-            needs_meta = data["needs_meta"]
-            is_fork_loser = data["is_fork_loser"]
-            p_data_ts = data["p_data_ts"]
-            p_meta_ts = data["p_meta_ts"]
-            l_data_ts = data["l_data_ts"]
-            l_meta_ts = data["l_meta_ts"]
-            l_is_del = data["l_is_del"]
+    def _fetcher(self, transport: SecureNetworkTransport, pull_list: dict, last_seen: float = 0.0):
+        """Pulls everything the auditor asked for, committing in checkpoints.
 
-            # 0. FORK PROTECTION: Save unseen local edit as a Conflicted Copy first
-            if is_fork_loser and not l_is_del and l_meta_ts > 0:
-                self.skewer.push(LocalOpcodes.LOCAL_FORK, uuid=p_uuid, active_v_ts=l_meta_ts)
+        Deletes, renames and forks are pushed to the skewer one by one as
+        before. File data is received into one checkpoint temp file and
+        committed as a single NET_BATCH whenever the checkpoint fills (by bytes
+        or by file count), so N files cost one map write per checkpoint instead
+        of one each. A checkpoint boundary only ever falls BETWEEN files: a file
+        is either wholly in a checkpoint or not in it at all.
+        """
+        checkpoint = _ReceiveCheckpoint(self.dir, self.vault_manager.network_checkpoint_budget())
+        failures = []
 
-            # 1. DELETIONS (Network Bypass)
-            if p_action == self.ledger.ACTION_DELETE:
-                self.skewer.push(LocalOpcodes.NET_DEL, uuid=p_uuid, local_v_ts=l_meta_ts, remote_v_ts=p_meta_ts)
-                self.skewer.push(
-                    LocalOpcodes.LOCAL_MARK_SYNC,
-                    uuid=p_uuid, data_ts=p_data_ts, meta_ts=p_meta_ts, is_del=True
-                )
-                continue
+        def commit_checkpoint():
+            nonlocal failures
+            if checkpoint.is_empty() and not failures:
+                return
+            temp_path, specs, length = checkpoint.seal()
+            self.skewer.push(
+                LocalOpcodes.NET_BATCH,
+                temp_path=temp_path, specs=specs, length=length,
+                failures=failures, last_seen=last_seen
+            )
+            failures = []
+            # Wait for the commit, so checkpoint files never pile up on disk.
+            self.skewer.task_queue.join()
 
-            # 2. REQUEST DATA OR METADATA FROM PEER
-            req_opcode = Opcodes.FORCE_FULL if p_action == self.ledger.ACTION_EDIT else Opcodes.REQ_META
-            transport.send_message(req_opcode, p_uuid)
-            opcode, payload = transport.receive_message(timeout=30.0)
+        try:
+            for p_uuid, data in pull_list.items():
+                p_action = data["action"]
+                needs_meta = data["needs_meta"]
+                is_fork_loser = data["is_fork_loser"]
+                p_data_ts = data["p_data_ts"]
+                p_meta_ts = data["p_meta_ts"]
+                l_data_ts = data["l_data_ts"]
+                l_meta_ts = data["l_meta_ts"]
+                l_is_del = data["l_is_del"]
+                l_live_v_ts = data.get("l_live_v_ts")
 
-            if opcode in (Opcodes.SYNC_ERR, Opcodes.SYNC_NUL):
-                continue  
+                # 0. FORK PROTECTION: Save unseen local edit as a Conflicted Copy first
+                if is_fork_loser and not l_is_del and l_meta_ts > 0:
+                    self.skewer.push(LocalOpcodes.LOCAL_FORK, uuid=p_uuid, active_v_ts=l_meta_ts)
 
-            # 3. PROCESS INCOMING METADATA AND FILE HEADERS
-            if opcode == Opcodes.VAULT_META:
+                # 1. DELETIONS (Network Bypass)
+                if p_action == self.ledger.ACTION_DELETE:
+                    self.skewer.push(LocalOpcodes.NET_DEL, uuid=p_uuid, local_v_ts=l_meta_ts, remote_v_ts=p_meta_ts)
+                    self.skewer.push(
+                        LocalOpcodes.LOCAL_MARK_SYNC,
+                        uuid=p_uuid, data_ts=p_data_ts, meta_ts=p_meta_ts, is_del=True
+                    )
+                    continue
+
+                # 2. REQUEST DATA OR METADATA FROM PEER
+                req_opcode = Opcodes.FORCE_FULL if p_action == self.ledger.ACTION_EDIT else Opcodes.REQ_META
+                transport.send_message(req_opcode, p_uuid)
+                opcode, payload = transport.receive_message(timeout=30.0)
+
+                if opcode in (Opcodes.SYNC_ERR, Opcodes.SYNC_NUL):
+                    failures.append((p_uuid, p_meta_ts))
+                    continue
+
+                if opcode != Opcodes.VAULT_META:
+                    failures.append((p_uuid, p_meta_ts))
+                    transport.send_message(Opcodes.ACQ_FAIL)
+                    continue
+
+                # 3. PROCESS INCOMING METADATA AND FILE HEADERS
                 try:
                     header_file = msgpack.unpackb(payload, raw=False)
-                    
+
                     # SCENARIO A: METADATA RENAME ONLY
                     if header_file.get("type") == "rename":
                         self.skewer.push(
-                            LocalOpcodes.NET_META, 
-                            uuid=p_uuid, 
-                            local_v_ts=l_meta_ts, 
-                            remote_v_ts=p_meta_ts, 
+                            LocalOpcodes.NET_META,
+                            uuid=p_uuid,
+                            local_v_ts=l_meta_ts,
+                            remote_v_ts=p_meta_ts,
                             new_virtual_path=header_file["v_path"]
                         )
                         transport.send_message(Opcodes.ACQ_OK)
@@ -1066,27 +1195,34 @@ class NetworkWorker:
                             uuid=p_uuid, data_ts=l_data_ts, meta_ts=p_meta_ts, is_del=False
                         )
 
-                    # SCENARIO B: FULL FILE DATA TRANSFER
+                    # SCENARIO B: FULL FILE DATA TRANSFER, INTO THE CHECKPOINT
                     elif header_file.get("type") == "data_header":
-                        transport.send_message(Opcodes.ACQ_OK)
-                        
-                        #1. Calculate total bytes from the incoming hashmap
                         incoming_hashmap = header_file["hashmap"]
+                        total_chunks = header_file["total_chunks"]
+                        if len(incoming_hashmap) != total_chunks:
+                            # Refuse before the stream starts, so both sides stay in step.
+                            failures.append((p_uuid, p_meta_ts))
+                            transport.send_message(Opcodes.ACQ_FAIL)
+                            continue
                         total_bytes = sum(c["end"] - c["start"] for c in incoming_hashmap)
+
+                        # Never hold small files hostage behind a large one.
+                        if not checkpoint.is_empty() and checkpoint.bytes + total_bytes > checkpoint.budget:
+                            commit_checkpoint()
+
+                        transport.send_message(Opcodes.ACQ_OK)
                         filename = os.path.basename(header_file["v_path"])
-
-                        # 2. Turn on the progress bar before starting the stream
                         self.vault_manager.progress.start_transfer(filename, total_bytes, "Downloading")
-
+                        mark = checkpoint.mark()
                         try:
-                            # Delegate temp file streaming to VaultManager (orchestrator)
-                            # (No changes to inputs!)
-                            tmp_path = self.vault_manager.download_temp_file(
-                                self._sync_file_stream(transport, header_file["total_chunks"]), 
-                                self.dir
+                            chunks = checkpoint.write_stream(
+                                self._sync_file_stream(transport, total_chunks),
+                                [c["iv"] for c in incoming_hashmap]
                             )
+                        except Exception:
+                            checkpoint.rollback(mark)
+                            raise
                         finally:
-                            # 3. Turn off the progress bar safely
                             self.vault_manager.progress.end_transfer()
 
                         # Asymmetric resolution: If we only needed data (our local rename is newer),
@@ -1099,36 +1235,37 @@ class NetworkWorker:
                             target_v_path = local_meta["virtual_path"] if local_meta else header_file["v_path"]
                             final_meta_ts = l_meta_ts
 
-                        # If file was deleted locally (State 3 resurrection), pass local_v_ts=0
-                        active_local_v_ts = 0 if l_is_del else l_meta_ts
+                        checkpoint.add({
+                            "uuid": p_uuid,
+                            "remote_v_ts": final_meta_ts,
+                            "l_live_v_ts": l_live_v_ts,
+                            "virtual_path": target_v_path,
+                            "created_at": header_file.get("created_at"),
+                            "chunks": chunks,
+                            "synced": (p_data_ts, final_meta_ts, False),
+                        })
+                        if checkpoint.full():
+                            commit_checkpoint()
 
-                        self.skewer.push(
-                            LocalOpcodes.NET_DATA,
-                            tmp_filepath=tmp_path,
-                            virtual_path=target_v_path,
-                            uuid=p_uuid,
-                            local_v_ts=active_local_v_ts,
-                            remote_v_ts=final_meta_ts,
-                            created_at=header_file.get("created_at"),
-                            hashmap=header_file["hashmap"]
-                        )
-                        self.skewer.push(
-                            LocalOpcodes.LOCAL_MARK_SYNC,
-                            uuid=p_uuid, data_ts=p_data_ts, meta_ts=final_meta_ts, is_del=False
-                        )
+                    else:
+                        failures.append((p_uuid, p_meta_ts))
+                        transport.send_message(Opcodes.ACQ_FAIL)
+
                 except Exception as e:
-                    print(f"[-] Data transfer failed for {p_uuid.hex()[:8]}: {e}")
+                    print(f"[-] Data transfer failed for {p_uuid.hex()}: {e}")
+                    failures.append((p_uuid, p_meta_ts))
                     try:
                         transport.send_message(Opcodes.ACQ_FAIL)
                     except Exception:
                         pass
-            else:
-                transport.send_message(Opcodes.ACQ_FAIL)
 
-        # 4. FLUSH DISK QUEUE BEFORE HANDING TURN TO PEER
+            # 4. COMMIT THE LAST PARTIAL CHECKPOINT BEFORE HANDING THE TURN TO PEER
+            commit_checkpoint()
+        finally:
+            checkpoint.discard()
+
         if self.skewer:
             self.skewer.task_queue.join()
-        # print("[*] Local pull complete. Handing turn over to peer.")
         transport.send_message(Opcodes.SYNC_NUL)
 
 
@@ -1144,6 +1281,11 @@ class NetworkWorker:
                 continue
 
             req_uuid = payload
+            if self.vault_manager.is_local_only(req_uuid):
+                # Local-only files are left out of our ledger payload, so a peer
+                # only asks for one if the user toggled it mid-session.
+                transport.send_message(Opcodes.SYNC_ERR)
+                continue
             force_full = (opcode == Opcodes.FORCE_FULL)
             l_state = self.ledger.ledger.get(req_uuid)
             if not l_state:

@@ -101,11 +101,14 @@ class LocalOpcodes:
     LOCAL_EDIT = b"Q1004"
     LOCAL_FORK = b"Q1005" # Duplicate local file to (Conflicted Copy)
     LOCAL_RESTORE = b"Q1006" # Restore an archived/deleted file version
+    LOCAL_BATCH = b"Q1007" # Ingest an entire local folder as one commit
+    LOCAL_SYNC_POLICY = b"Q1008" # Mark a file local only (-1) or put it back into sync (3)
     
     # --- NETWORK QUEUEING (Q2) ---
     NET_DATA     = b"Q2000"  #Incoming File Data (Ingest/Edit). Maps to [V4000]
     NET_META     = b"Q2001"  #Incoming Metadata (Rename). Maps to [V3000]
     NET_DEL      = b"Q2002"  #Incoming Delete Action. Maps to Ledger "DELETE"
+    NET_BATCH    = b"Q2003"  #Incoming checkpoint: many files in one temp file, committed as one
     
     # --- SURGICAL / NUCLEAR OPERATIONS (Q3) ---
     VACUUM       = b"Q3000"  

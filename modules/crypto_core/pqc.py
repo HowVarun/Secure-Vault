@@ -43,7 +43,6 @@ class MLDSA:
                 return False
                 
     def close(self):
-        
         if hasattr(self, 'signature') and hasattr(self.signature, 'free'):
             self.signature.free()
 

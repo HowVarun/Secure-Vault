@@ -83,6 +83,20 @@ class TaSkewer:
                 ghost_io=args["ghost_io"]
             )
 
+        elif opcode == LocalOpcodes.LOCAL_BATCH:
+            self.orchestrator.batch_ingest(
+                folder_path=args["folder_path"],
+                vault_prefix=args.get("vault_prefix", ""),
+                overwrite_existing=args.get("overwrite_existing", True),
+                show_progress=args.get("show_progress", True)
+            )
+
+        elif opcode == LocalOpcodes.LOCAL_SYNC_POLICY:
+            self.orchestrator.set_sync_policy(
+                uuid=args["uuid"],
+                local_only=args["local_only"]
+            )
+
         elif opcode == LocalOpcodes.LOCAL_DELETE:
             self.orchestrator.delete_file(
                 uuid=args["uuid"],
@@ -136,6 +150,15 @@ class TaSkewer:
                 override_v_ts=args["remote_v_ts"]
             )
 
+        elif opcode == LocalOpcodes.NET_BATCH:
+            self.orchestrator.ingest_network_batch(
+                temp_path=args["temp_path"],
+                specs=args["specs"],
+                length=args["length"],
+                failures=args.get("failures", []),
+                last_seen=args.get("last_seen", 0.0)
+            )
+
         elif opcode == LocalOpcodes.NET_DATA:
             self.orchestrator.ingest_network_payload(
                 tmp_filepath=args["tmp_filepath"],
@@ -147,12 +170,6 @@ class TaSkewer:
                 created_at=args.get("created_at")
             )
             
-        elif opcode == LocalOpcodes.LOCAL_MARK_SYNC:
-            self.orchestrator.ledger.mark_synced(
-                args["uuid"],
-                args["v_ts"]
-            )
-
         # =====================================================================
         # CATEGORY Q3: SURGICAL / DEK / AUTH OPERATIONS
         # =====================================================================

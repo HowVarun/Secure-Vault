@@ -18,7 +18,6 @@ class SecureNetworkTransport:
 
     def _configure_socket(self):
         try:
-            # Disabling Nagle's algorithm (fixed IPPROTO_TCP spelling)
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             # Expanding OS kernel sliding window
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * onemb)

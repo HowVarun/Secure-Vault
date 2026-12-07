@@ -140,7 +140,7 @@ be enabled in your `liboqs` build.
 ## Running it
 
 ```bash
-python app3.py
+python apps/app4.py
 ```
 
 Vaults are created in and loaded from the `Vaults/` directory.
@@ -156,7 +156,7 @@ Vaults are created in and loaded from the `Vaults/` directory.
 
 | | |
 | --- | --- |
-| 1 | Add a file (ingest) |
+| 1 | Add a file, or a whole folder (ingested as one batch commit) |
 | 2 | Open / edit a file (Ghost Mode) |
 | 3 | Delete a file (soft) |
 | 4 | Rename a file |
@@ -167,13 +167,14 @@ Vaults are created in and loaded from the `Vaults/` directory.
 | 9 | Change the vault password |
 | 10 | Lock and close the vault |
 | 11 | Network sync, pairing and device manager |
+| 12 | Sync policy: mark files local only, put them back into sync, see sync health |
 
 Option 11 runs the `SyncWorker` in either server mode (wait for an incoming peer) or client mode
 (scan the LAN and connect), and exposes the trusted-devices manager: nicknames, pause/resume sync,
 soft unpair, and the compromised-device flag that arms the dead man's switch.
 
-`app.py` is the earlier single-process CLI, kept in the repo for reference. `app3.py` is the
-current entry point.
+All entry points live in `apps/` and can be launched from any folder. `app4.py` is the current
+CLI; `app3.py`, `app2.py` and `app.py` are earlier versions kept for reference.
 
 ### Testing two nodes on one machine
 
@@ -181,7 +182,7 @@ Set `SV_NODE` before launching. It offsets the listening port, namespaces the ke
 gives each node its own trusted-devices database:
 
 ```powershell
-$env:SV_NODE = "2"; python app3.py    # listens on 65433, separate identity
+$env:SV_NODE = "2"; python apps/app4.py    # listens on 65433, separate identity
 ```
 
 Leave it unset (or `1`) for normal use on port 65432.
@@ -191,8 +192,10 @@ Leave it unset (or `1`) for normal use on port 65432.
 ## Repository layout
 
 ```
-app3.py                      Current CLI entry point
-app.py                       Earlier CLI, retained for reference
+apps/app4.py                 Current CLI entry point
+apps/app.py, app2.py, app3.py  Earlier CLIs, retained for reference
+apps/bench_app.py            End-to-end benchmark: vault ingest + encrypted sync, two laptops
+apps/bench_raw.py            Raw TCP baseline for the same file-size sweep
 modules/                     Library code (see Architecture)
 Tests/                       Standalone scripts exercising crypto, sync and the PQC handshake
 Guidebooks/                  Design guidebooks (PDF) and the network protocol specifications
@@ -201,7 +204,24 @@ Vaults/                      Vault containers created at runtime (git-ignored)
 requirements.txt
 ```
 
-Git-ignored by design: `venv/`, `Putty_keys/`, `Vaults/`, `*.scaf`, `*.db`, `Guidebooks/`, `dev/`.
+Git-ignored by design: `venv/`, `Putty_keys/`, `Vaults/`, `*.scaf`, `*.db`, `Guidebooks/`, `dev/`,
+`bench_results/`.
+
+---
+
+## Benchmarks
+
+Both benchmarks sweep file sizes from 8 KB to 128 MB (x4 steps, 500 files each by default) and
+delete each step's data before the next one. At the default plan the largest step alone is
+64 GB on each laptop; both scripts check free disk first.
+
+```bash
+python apps/bench_raw.py server                 # receiver
+python apps/bench_raw.py client [--files 500] [--sizes 8K,32K,128K,512K,2M,8M,32M,128M]
+python apps/bench_app.py                        # interactive: pair, then receiver / sender sweep
+```
+
+Results are written to `bench_results/` as one CSV per step plus a summary.
 
 ---
 

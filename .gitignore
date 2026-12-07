@@ -28,3 +28,6 @@ build/
 
 # Ignure GUI-mockups
 GUI-mockups/
+
+# Ignore benchmark output (results, staging, received files)
+bench_results/

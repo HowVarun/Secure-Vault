@@ -1,4 +1,15 @@
 import os
+import sys
+
+# This app lives in apps/. Put the project root (which holds modules/ and
+# Vaults/) on the import path and make it the working directory, so the app
+# behaves exactly as it did at the root, whichever folder it is launched from.
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+if not getattr(sys, "frozen", False):
+    os.chdir(ROOT)
+
 import time
 import struct
 import traceback

@@ -138,10 +138,55 @@ class VaultIO:
 
     
     # ZONE 3: STREAM SPACE
-    def append_cargo(self, encrypted_chunk: bytes):
+    def append_cargo(self, encrypted_chunk: bytes, fsync: bool = True) -> tuple:
+        """Appends one encrypted chunk and returns its (start_byte, end_byte).
+
+        fsync=False defers the physical flush to fsync_vault(), which is what
+        batch ingestion and network streaming use to avoid stalling per chunk.
+        A deferred write is still safe against a process crash (close() hands
+        the bytes to the OS); only power loss can lose the tail, and that
+        leaves orphaned cargo plus a still-valid older map.
+        """
         with open(self.filepath, 'ab') as afile:
-            afile.write(encrypted_chunk) 
-            os.fsync(afile.fileno())
+            afile.seek(0, 2)
+            start_byte = afile.tell()
+            afile.write(encrypted_chunk)
+            end_byte = start_byte + len(encrypted_chunk)
+            if fsync:
+                afile.flush()
+                os.fsync(afile.fileno())
+        return start_byte, end_byte
+
+    def append_external(self, source_path: str, length: int, block_size: int = 1024 * 1024) -> int:
+        """Copies the first `length` bytes of another file onto .scaf EOF.
+
+        Returns the vault offset the copy starts at, so a chunk that sat at
+        offset X in the source now sits at base + X. This lands a whole network
+        checkpoint -- many files' ciphertext, already encrypted under this
+        vault's DEK -- in one sequential copy, instead of one read and one
+        append per chunk. fsync is left to the caller's fsync_vault().
+        """
+        with open(self.filepath, 'ab') as afile, open(source_path, 'rb') as sfile:
+            afile.seek(0, 2)
+            base = afile.tell()
+            remaining = length
+            while remaining > 0:
+                block = sfile.read(min(block_size, remaining))
+                if not block:
+                    raise EOFError(f"{source_path} ended {remaining} bytes early")
+                afile.write(block)
+                remaining -= len(block)
+        return base
+
+    def fsync_vault(self):
+        """Forces every buffered .scaf write to physical disk.
+
+        Called once before sync_map_to_disc() so the Zone 2 pointer can never
+        go live while the cargo it points at is still sitting in the OS cache.
+        """
+        with open(self.filepath, 'r+b') as f:
+            f.flush()
+            os.fsync(f.fileno())
     
     def append_map(self, iv: bytes, encrypted_chunk: bytes):
         with open(self.filepath, 'ab') as afile:

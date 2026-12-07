@@ -2,8 +2,8 @@
 
 
 a = Analysis(
-    ['app2.py'],
-    pathex=[],
+    ['apps/app2.py'],
+    pathex=[SPECPATH],
     binaries=[('C:/Users/varun/Project - SecureVault/dev/liboqs/build/bin/Release/oqs.dll', '.')],
     datas=[],
     hiddenimports=[],

@@ -1,17 +1,77 @@
 import os
+import sys
+
+# This app lives in apps/. Put the project root (which holds modules/ and
+# Vaults/) on the import path and make it the working directory, so the app
+# behaves exactly as it did at the root, whichever folder it is launched from.
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+if not getattr(sys, "frozen", False):
+    os.chdir(ROOT)
+
 import time
 import traceback
 from modules.orchestrator import VaultManager
 from modules.daemons import TaSkewer
-from modules.network import NetworkWorker
-from modules.system import LocalOpcodes
+from modules.network.network_worker import NetworkWorker
+from modules.daemons import AutoSyncDaemon
+from modules.system import LocalOpcodes, TransferProgress
 from modules.crypto_core import hashing, AesGcm
-from modules.system.ghostfile import GhostFileIO  # Adjust import path if GhostFileIO is in another submodule
-
+from modules.system.ghostfile import GhostFileIO
 
 
 def clear_screen():
     os.system('cls' if os.name == 'nt' else 'clear')
+
+
+# ==========================================
+# Background Service Lifecycle Helpers
+# ==========================================
+def start_vault_services(manager: VaultManager):
+    """Boots Progress Tracker, TaSkewer, NetworkWorker, and AutoSyncDaemon."""
+    if not getattr(manager, 'progress', None):
+        manager.progress = TransferProgress()
+
+    if not getattr(manager, 'skewer', None):
+        manager.skewer = TaSkewer(manager)
+
+    if not getattr(manager, 'worker', None):
+        manager.worker = NetworkWorker(
+            vault_manager=manager
+        )
+
+    # Start TCP listener and SYNC beacon.
+    if not manager.worker.is_running:
+        manager.worker.start()
+
+    if not getattr(manager, 'sync_daemon', None):
+        manager.sync_daemon = AutoSyncDaemon(network_worker=manager.worker)
+        manager.sync_daemon.start()
+
+
+def stop_vault_services(manager: VaultManager):
+    """Cleanly stops AutoSyncDaemon, NetworkWorker, and TaSkewer when locking vault."""
+    if getattr(manager, 'sync_daemon', None):
+        try:
+            manager.sync_daemon.stop()
+        except Exception:
+            pass
+        manager.sync_daemon = None
+
+    if getattr(manager, 'worker', None):
+        try:
+            manager.worker.stop()
+        except Exception:
+            pass
+        manager.worker = None
+
+    if getattr(manager, 'skewer', None):
+        try:
+            manager.skewer.stop()
+        except Exception:
+            pass
+        manager.skewer = None
 
 
 # ==========================================
@@ -26,7 +86,6 @@ def explore_vault(manager, include_deleted=False):
         active_uuids = {u for u, _ in active_list}
         
         if include_deleted:
-            # Only show files that are NOT currently active, and pick the latest v_ts per UUID
             latest_deleted = {}
             for row in manager.vaultdb.get_complete_meta():
                 u, ts, is_act = row['uuid'], row['v_ts'], row['is_active']
@@ -44,7 +103,6 @@ def explore_vault(manager, include_deleted=False):
             meta = manager.vaultdb.get_meta(uuid, v_ts)
             if not meta or not meta.get('virtual_path'):
                 continue
-            # Strip .del_<timestamp> suffix when browsing deleted files
             path = meta['virtual_path'].split('.del_')[0] if include_deleted else meta['virtual_path']
             
             if path.startswith(current_dir):
@@ -165,8 +223,6 @@ def open_and_track_ghost_file(manager, uuid: bytes, v_ts: int):
     meta = manager.vaultdb.get_meta(uuid, v_ts)
     chunks = manager.hashmap.get_meta(uuid, v_ts)
 
-    
-    
     if not meta or not chunks:
         raise FileNotFoundError("File metadata or chunks missing in vault.")
 
@@ -181,9 +237,6 @@ def open_and_track_ghost_file(manager, uuid: bytes, v_ts: int):
             pt = local_aes.decrypt_cipherstream(chunk['iv'], ct)
             ghost_io.write_decrypted_chunk(ghost_path, pt)
 
-
-
-    # ADDED TRACKERS HERE
     with open(ghost_path, 'rb') as f:
         original_hash = hashlib.sha256(f.read()).digest()
     original_mtime = os.path.getmtime(ghost_path)
@@ -210,57 +263,74 @@ def open_and_track_ghost_file(manager, uuid: bytes, v_ts: int):
 # ==========================================
 # Peer Discovery & Trusted Device Manager
 # ==========================================
-def scan_and_connect_peer(worker: NetworkWorker, is_clone_mode: bool = False):
-    print("\n[*] Scanning local network for SecureVault peers via mDNS (5 seconds)...")
-    peers = worker.discovery.scan_for_devices(scan_time_seconds=5)
-    
+def scan_and_connect_peer(worker: NetworkWorker, is_pair_mode: bool = False):
+    scan_mode = "PAIR" if is_pair_mode else "SYNC"
+    print(f"\n[*] Scanning local network for monolog peers via mDNS (5 seconds, mode={scan_mode})...")
+    peers = worker.discovery.scan_for_devices(scan_time_seconds=5, mode=scan_mode)
+
     if not peers:
-        input("\n[-] No peers found on the local network. Press Enter.")
+        input("\n[-] No matching peers found on the local network. Press Enter.")
         return False
-        
-    print("\n" + "="*55)
+
+    print("\n" + "="*65)
     print(" 📡 DISCOVERED PEERS ON NETWORK")
-    print("="*55)
-    peer_list = list(peers.items())
-    
-    for idx, (raw_name, data) in enumerate(peer_list, 1):
-        display_name = raw_name.replace("._securevault._tcp.local.", "")
+    print("="*65)
+    peer_list = []
+
+    for raw_name, data in peers.items():
+        display_name = (
+            raw_name.replace("._monolog-sync._tcp.local.", "")
+            .replace("._monolog-pair._tcp.local.", "")
+        )
         raw_hash_str = data.get('ML-DSA-HASH', '')
         short_hash = raw_hash_str[:8] if raw_hash_str else "EMPTY"
-        
-        status_tag = "NEW / UNPAIRED"
-        if not is_clone_mode and raw_hash_str:
-            peer_bytes = hashing.hash_convert_bytes(raw_hash_str)
-            if worker.peers.check_if_compromised(peer_bytes):
+        beacon_mode = data.get('mode', 'SYNC')
+
+        peer_bytes = hashing.hash_convert_bytes(raw_hash_str) if raw_hash_str else b""
+        is_trusted = worker.peers.is_device_trusted(peer_bytes, worker.vault_id) if peer_bytes else False
+        is_compromised = worker.peers.check_if_compromised(peer_bytes) if peer_bytes else False
+
+        # === THE FILTER ===
+        # If it's a SYNC beacon from a total stranger, hide it from the UI completely
+        if beacon_mode == "SYNC" and not is_trusted and not is_compromised:
+            continue
+
+        status_tag = f"NEW / UNPAIRED [{beacon_mode} BEACON]"
+        if not is_pair_mode and raw_hash_str:
+            if is_compromised:
                 status_tag = "☠️ COMPROMISED (WILL WIPE)"
-            else:
-                trust_info = worker.peers.is_device_trusted(peer_bytes, worker.vault_id)
-                if trust_info:
-                    nick = trust_info.get('nickname') or trust_info.get('device_name')
-                    paused = " [PAUSED]" if trust_info.get('is_paused') == 1 else ""
-                    status_tag = f"✅ TRUSTED ({nick}){paused}"
-                    
-        print(f"  {idx}. {display_name} ({data['ip']}:{data['port']}) [{short_hash}...] -> {status_tag}")
+            elif is_trusted:
+                nick = is_trusted.get('nickname') or is_trusted.get('device_name')
+                paused = " [PAUSED]" if is_trusted.get('is_paused') == 1 else ""
+                status_tag = f"✅ TRUSTED ({nick}){paused}"
+
+        peer_list.append((raw_name, data))
+        print(f"  {len(peer_list)}. {display_name} ({data['ip']}:{data['port']}) [{short_hash}...] -> {status_tag}")
+
+    if not peer_list:
+        input("\n[-] No eligible peers found. Press Enter.")
+        return False
+
     print("  0. Cancel")
-    
+
     p_choice = input("\nSelect a peer to connect to: ").strip()
     if p_choice == '0' or not p_choice.isdigit() or not (1 <= int(p_choice) <= len(peer_list)):
         return False
-        
+
     _, selected_data = peer_list[int(p_choice) - 1]
     target_ip = selected_data["ip"]
     target_port = selected_data["port"]
     expected_mdns_hash = hashing.hash_convert_bytes(selected_data["ML-DSA-HASH"])
-    
+
     print(f"\n[*] Initiating zero-trust connection to {target_ip}:{target_port}...")
     status = worker._route_outbound_connection(target_ip, target_port, expected_mdns_hash)
-    
+
     if status == "UNPAIRED_BY_PEER":
         retry = input("\n[!] Error connecting: Most likely the peer removed you from pairing. Wish to re-pair now? (y/n): ").strip().lower()
         if retry == 'y':
             print(f"\n[*] Re-initiating connection to {target_ip}:{target_port} for Re-Pairing...")
             worker._route_outbound_connection(target_ip, target_port, expected_mdns_hash)
-            
+
     return True
 
 
@@ -269,17 +339,14 @@ def manage_trusted_devices_menu(worker: NetworkWorker):
         clear_screen()
         vault_id = worker.vault_id
         
-        # 1. Get peers for CURRENT vault (Options 1, 2, 3)
         vault_peers = worker.peers.get_vault_peers(vault_id)
         peers_dict = {p['ml_dsa_hash']: p for p in vault_peers}
         peers = list(peers_dict.values())
 
-        # 2. Get ALL peers EVER KNOWN (Options 4, 5)
         raw_peers_data = worker.peers.get_all_peers()
         raw_peers_dict = {rp['ml_dsa_hash']: rp for rp in raw_peers_data}
         raw_peers = list(raw_peers_dict.values())
 
-        # --- MAIN MENU ---
         print("\n" + "="*55)
         print(" ⚙️  TRUSTED DEVICES MANAGER")
         print("="*55)
@@ -296,12 +363,10 @@ def manage_trusted_devices_menu(worker: NetworkWorker):
         if sub not in ('1', '2', '3', '4', '5'):
             continue
             
-        # --- SMART LIST SELECTION ---
         use_global_list = sub in ('4', '5')
         active_list = raw_peers if use_global_list else peers
         list_title = "ALL KNOWN DEVICES (Global)" if use_global_list else "TRUSTED DEVICES (Current Vault)"
         
-        # --- PRINT THE SELECTED LIST ---
         print("\n" + "="*55)
         print(f" 🤝 {list_title}")
         print("="*55)
@@ -328,17 +393,14 @@ def manage_trusted_devices_menu(worker: NetworkWorker):
 
         print("-" * 55)
         
-        # --- GET TARGET DEVICE ---
         idx_str = input("Select device number (0 to cancel): ").strip()
         if idx_str == '0' or not idx_str.isdigit() or not (1 <= int(idx_str) <= len(active_list)):
             continue
             
-        # Safely extract from the list we just printed
         target_peer = active_list[int(idx_str) - 1]
         t_hash = target_peer['ml_dsa_hash']
         t_name = target_peer.get('nickname') or target_peer.get('device_name')
 
-        # --- EXECUTE ACTION ---
         if sub == '1':
             new_nick = input(f"Enter new nickname for [{t_name}]: ").strip()
             if new_nick:
@@ -368,6 +430,8 @@ def manage_trusted_devices_menu(worker: NetworkWorker):
             if confirm == 'y':
                 worker.peers.remove_compromise_flag(t_hash)
                 input(f"[+] Dead Man's Switch DISARMED for [{t_name}]. Press Enter.")
+
+
 # ==========================================
 # Main Menus
 # ==========================================
@@ -384,11 +448,13 @@ def main_menu():
     return input("Select an option: ").strip()
 
 
-def vault_menu(vault_path):
+def vault_menu(vault_path, manager):
     clear_screen()
-    print("\n" + "="*45)
-    print(f" 🔓 ACTIVE VAULT: {os.path.basename(vault_path)}")
-    print("="*45)
+    daemon_active = getattr(manager, 'sync_daemon', None) and manager.sync_daemon.is_running
+    sync_badge = "🟢 AUTO-SYNC ON (PFS Tunnel)" if daemon_active else "⏸️ AUTO-SYNC PAUSED"
+    print("\n" + "="*55)
+    print(f" 🔓 ACTIVE VAULT: {os.path.basename(vault_path)} | {sync_badge}")
+    print("="*55)
     print("1. Add a File (Ingest)")
     print("2. Open / Edit a File (Ghost Mode)")
     print("3. Delete a File")
@@ -431,11 +497,11 @@ def run_cli():
                 mp = input("Enter Master Password: ")
                 wp = input("Enter Weak PIN: ")
                 
-                manager = VaultManager(active_vault_path)
                 try:
+                    manager = VaultManager(active_vault_path)
                     manager.create_new_vault(mp, wp)
-                    manager.skewer = TaSkewer(manager)
-                    input("\n[+] Vault created and unlocked! Press Enter to continue.")
+                    start_vault_services(manager)
+                    input("\n[+] Vault created, unlocked, and 24/7 Auto-Sync started! Press Enter.")
                 except Exception as e:
                     print(f"\n[!] Error: {e}")
                     manager = None
@@ -461,18 +527,19 @@ def run_cli():
                 mp = input("Enter Master Password: ")
                 wp = input("Enter Weak PIN: ")
                 
-                manager = VaultManager(active_vault_path)
+                
                 try:
+                    manager = VaultManager(active_vault_path)
                     manager.unlock_hash(mp, wp)
                     manager.boot_vault()
-                    manager.skewer = TaSkewer(manager)
-                    input("\n[+] Vault unlocked! Press Enter to continue.")
+                    start_vault_services(manager)
+                    input("\n[+] Vault unlocked and 24/7 Auto-Sync started! Press Enter.")
                 except Exception as e:
                     print(f"\n[!] Error unlocking vault: {e}")
                     manager = None
                     time.sleep(2)
 
-            # 3. CLONE VAULT FROM PEER (DASHBOARD MODE - NO UNLOCKED VAULT)
+            # 3. CLONE VAULT FROM PEER
             elif choice == '3':
                 path = input("\nEnter destination filename for cloned vault (e.g., cloned.scaf): ").strip()
                 if not path:
@@ -480,26 +547,34 @@ def run_cli():
                 if not path.endswith('.scaf'):
                     path += '.scaf'
                 active_vault_path = os.path.join(vaults_dir, path)
+
+                try:
+                    temp_manager = VaultManager(active_vault_path)
+                    temp_manager.progress = TransferProgress()
+                except Exception as e:
+                    print(f"\n[!] Error unlocking vault: {e}")
+                    manager = None
+                    time.sleep(2)
                 
-                # Instantiate unbooted VaultManager (dek is None -> triggers PRE_VAULT_SETUP & wants_clone=True)
-                temp_manager = VaultManager(active_vault_path)
-                worker = NetworkWorker(temp_manager)
-                worker.start()
+                # DYNAMIC PORT FIX FOR CLONING:
+                node_id = int(os.getenv("SV_NODE", "1"))
+                listen_port = 65431 + node_id
+                
+                worker = NetworkWorker(vault_manager=temp_manager, port=listen_port)
                 
                 try:
-                    connected = scan_and_connect_peer(worker, is_clone_mode=True)
+                    connected = scan_and_connect_peer(worker, is_pair_mode=True)
                     if connected and getattr(temp_manager, 'dek', None):
-                        # Clone succeeded and booted inside _execute_pairing_client!
-                        if not getattr(temp_manager, 'skewer', None):
-                            temp_manager.skewer = TaSkewer(temp_manager)
+                        worker.stop()  # Stop temp worker
                         manager = temp_manager
-                        input("\n[+] Cloned Vault is now active! Press Enter to enter Vault Menu.")
+                        start_vault_services(manager) # Boot full services securely
+                        input("\n[+] Cloned Vault is now active with 24/7 Auto-Sync! Press Enter.")
                     else:
+                        worker.stop()
                         input("\n[-] Clone session ended without importing a vault. Press Enter.")
                 except Exception as e:
-                    input(f"\n[!] Clone Error: {e}\nPress Enter.")
-                finally:
                     worker.stop()
+                    input(f"\n[!] Clone Error: {e}\nPress Enter.")
 
             # 4. EXIT
             elif choice == '4':
@@ -509,10 +584,9 @@ def run_cli():
         # INSIDE UNLOCKED VAULT MENU
         # =========================================================================
         else:
-            if not getattr(manager, 'skewer', None):
-                manager.skewer = TaSkewer(manager)
-
-            choice = vault_menu(active_vault_path)
+            # Failsafe start for daemons
+            start_vault_services(manager)
+            choice = vault_menu(active_vault_path, manager)
             
             # 1. INGEST FILE
             if choice == '1':
@@ -523,12 +597,26 @@ def run_cli():
                 
                 target_dir = pick_directory(manager)
                 if target_dir:
-                    default_name = os.path.basename(source)
-                    v_name = input(f"\nEnter filename for vault (Leave blank to use '{default_name}'): ").strip()
-                    if not v_name:
-                        v_name = default_name
+                    default_name, ext = os.path.splitext(os.path.basename(source))
+                    user_input = input(f"\nEnter filename [w/o extension] (Leave blank to use '{default_name + ext}'): ").strip()
+                    
+                    if not user_input:
+                        # User left it blank; use original name and extension
+                        v_name = default_name + ext
+                    else:
+                        input_name, input_ext = os.path.splitext(user_input)
                         
+                        if input_ext == "":
+                            v_name = user_input + ext
+                        elif input_ext != ext:
+                    
+                            print(f"[*] Note: Changed file extension from '{ext}' to '{input_ext}'")
+                            v_name = user_input
+                        else:
+                            v_name = user_input
+                            
                     v_path = target_dir + v_name
+
                     try:
                         manager.skewer.push(
                             LocalOpcodes.LOCAL_INGEST,
@@ -593,7 +681,6 @@ def run_cli():
                 if selection:
                     uuid, archived_v_ts = selection
                     try:
-                        # Check if there is currently an active version of this UUID
                         active_dict = dict(manager.vaultdb.get_active_files())
                         active_v_ts = active_dict.get(uuid, 0)
                         
@@ -637,7 +724,6 @@ def run_cli():
                 except Exception as e:
                     input(f"\n[!] Error during defragmentation: {e}\n{traceback.format_exc()}\nPress Enter.")
 
-            
             # 8. ROTATE TITANIUM DEK + COMPROMISED DEVICE PROMPT
             elif choice == '8':
                 print("\n" + "="*45 + "\n 🔑 ROTATING TITANIUM DEK (SEVER & ISOLATE)\n" + "="*45)
@@ -645,11 +731,10 @@ def run_cli():
                 wp = input("Enter Current Weak PIN: ")
                 
                 try:
-                    # Capture current vault_id and peers BEFORE rotating the DEK changes the vault_id!
-                    temp_worker = NetworkWorker(manager)
-                    temp_worker.peers.create_db() # Failsafe to ensure DB exists
-                    old_vault_id = temp_worker.vault_id
-                    paired_peers = temp_worker.peers.get_vault_peers(old_vault_id)
+                    worker = manager.worker
+                    worker.peers.create_db()
+                    old_vault_id = worker.vault_id
+                    paired_peers = worker.peers.get_vault_peers(old_vault_id)
                     
                     if not paired_peers:
                         print("\n[*] No paired devices found for this vault.")
@@ -676,7 +761,7 @@ def run_cli():
                         
                         if nuke_choice == 'all':
                             for p in paired_peers:
-                                temp_worker.peers.mark_device_compromised(p['ml_dsa_hash'])
+                                worker.peers.mark_device_compromised(p['ml_dsa_hash'])
                             print("[☠️] All previous peers flagged for NUCLEAR_WIPE.")
                             
                         elif nuke_choice != 'none' and nuke_choice:
@@ -686,7 +771,7 @@ def run_cli():
                                     idx = int(i_str) - 1
                                     if 0 <= idx < len(paired_peers):
                                         t_hash = paired_peers[idx]['ml_dsa_hash']
-                                        temp_worker.peers.mark_device_compromised(t_hash)
+                                        worker.peers.mark_device_compromised(t_hash)
                                         print(f"[☠️] {paired_peers[idx].get('device_name', 'Device')} flagged for NUCLEAR_WIPE.")
 
                     manager.skewer.push(LocalOpcodes.ROTATE_DEK, master_pass=mp, weak_pass=wp)
@@ -696,9 +781,7 @@ def run_cli():
                     print("[*] Vault is now LOCKED for security. You must re-authenticate with the new password.")
                     input("Press Enter to return to the Main Menu...")
                     
-                    # Tear down the session in the UI
-                    if getattr(manager, 'skewer', None):
-                        manager.skewer.stop()
+                    stop_vault_services(manager)
                     manager = None
                     active_vault_path = ""
                     
@@ -729,49 +812,63 @@ def run_cli():
                     
             # 10. LOCK & CLOSE VAULT
             elif choice == '10':
-                if getattr(manager, 'skewer', None):
-                    manager.skewer.stop()
+                stop_vault_services(manager)
                 manager.lock_vault()
-                input("\n[*] Vault locked. RAM shredded. Ledger encrypted. Press Enter.")
+                input("\n[*] Vault locked. RAM shredded. Background daemons stopped. Press Enter.")
                 manager = None
                 active_vault_path = ""
 
             # 11. NETWORK SYNC, PAIRING & DEVICE MANAGER
             elif choice == '11':
-                worker = NetworkWorker(manager)
-                worker.start()
+                worker = manager.worker
+                daemon = manager.sync_daemon
                 
-                try:
-                    while True:
-                        clear_screen()
-                        print("\n" + "="*50 + "\n 🌐 NETWORK SYNC & PAIRING ENGINE\n" + "="*50)
-                        print(f"Local Device : {worker.local_name} ({worker.local_type})")
-                        print(f"Listening On : Port {worker.port} (mDNS Active)")
-                        print(f"Vault ID     : {worker.vault_id.hex()[:16]}...")
-                        print("-" * 50)
-                        print("1. Wait for Incoming Connection (Server Mode - Sync / Pair / Serve Clone)")
-                        print("2. Scan & Connect to Peer (Client Mode - Auto-Sync if Trusted / Re-Pair if Untrusted)")
-                        print("3. Manage Trusted Devices (Nickname / Pause / Unpair / Nuclear Wipe)")
-                        print("0. Return to Vault Menu")
-                        
-                        net_choice = input("\nSelect option: ").strip()
-                        
-                        if net_choice == '0':
-                            break
-                        elif net_choice == '1':
-                            print("\n[*] Listening for peer connections... (Press Ctrl+C to stop waiting)")
-                            try:
-                                while True:
-                                    time.sleep(1)
-                            except KeyboardInterrupt:
-                                print("\n[*] Stopped waiting.")
-                        elif net_choice == '2':
-                            scan_and_connect_peer(worker, is_clone_mode=False)
-                            input("\n[*] Network operation finished. Press Enter to continue.")
-                        elif net_choice == '3':
-                            manage_trusted_devices_menu(worker)
-                finally:
-                    worker.stop()
+                while True:
+                    clear_screen()
+                    daemon_status = "🟢 RUNNING (15s Cycle + Jitter)" if daemon.is_running else "⏸️ PAUSED"
+                    print("\n" + "="*55 + "\n 🌐 NETWORK SYNC & PAIRING ENGINE\n" + "="*55)
+                    device_name, device_type = worker.get_device_identity()
+                    print(f"Local Device : {device_name} ({device_type})")
+                    print(f"Listening On : Port {worker.port} (24/7 Stealth Sync Beacon Active)")
+                    print(f"Auto-Sync    : {daemon_status}")
+                    print(f"Vault ID     : {worker.vault_id.hex()[:16]}...")
+                    print("-" * 55)
+                    print("1. Enter Pairing / Clone Server Mode ")
+                    print("2. Scan & Connect to Peer (Manual Pair / Re-Pair / Force Sync)")
+                    print("3. Manage Trusted Devices (Nickname / Pause / Unpair / Nuclear Wipe)")
+                    print("4. Toggle Local Auto-Sync Daemon (Pause / Resume)")
+                    print("0. Return to Vault Menu (Auto-Sync continues in background)")
+                    
+                    net_choice = input("\nSelect option: ").strip()
+                    
+                    if net_choice == '0':
+                        break
+                    elif net_choice == '1':
+                        worker.enable_pairing_mode()
+                        print("[*] Waiting up to 10 minutes for incoming Pair / Clone / Sync...")
+                        print("[*] (Press Ctrl+C to exit Pairing Mode early)")
+                        start_t = time.time()
+                        try:
+                            while time.time() - start_t < 600:
+                                time.sleep(1)
+                            print("\n[*] 10-minute Pairing Mode window expired.")
+                        except KeyboardInterrupt:
+                            print("\n[*] Exited Pairing Mode.")
+                        finally:
+                            worker.disable_pairing_mode()
+                            input("Press Enter to continue.")
+                    elif net_choice == '2':
+                        scan_and_connect_peer(worker, is_pair_mode=True)
+                        input("\n[*] Network operation finished. Press Enter to continue.")
+                    elif net_choice == '3':
+                        manage_trusted_devices_menu(worker)
+                    elif net_choice == '4':
+                        if daemon.is_running:
+                            daemon.stop()
+                            input("\n[⏸️] Local Auto-Sync Daemon paused. Press Enter.")
+                        else:
+                            daemon.start()
+                            input("\n[🟢] Local Auto-Sync Daemon resumed. Press Enter.")
 
 
 if __name__ == "__main__":
